@@ -20,6 +20,7 @@ from app.safety import CRISIS_REPLY, is_crisis
 from app.tools import TOOLS, Context, run_tool
 
 GREETING_GAP = timedelta(hours=6)  # 마지막 대화 뒤 이만큼 지나면 앱을 열 때 먼저 말을 건다
+GREETING_FALLBACK = "지금 알려 줄 약속이 있어."  # 모델이 실패했을 때 약속 알림과 함께 보내는 문장
 
 
 def system_prompt(character, now, location, memories, summary, tool_lines=(), clarify=False):
@@ -118,8 +119,16 @@ def greet(uid, llm, store):
     if not last:
         guide.append("처음 만난 사이다. 이름을 넣어 짧게 자기소개를 한다.")
     system += "\n\n[먼저 말 걸기]\n" + " ".join(guide)
-    text = llm.complete_text([{"role": "system", "content": system},
-                              {"role": "user", "content": "(앱을 열었다. 먼저 말을 걸어 줘)"}])
+    try:
+        text = llm.complete_text([{"role": "system", "content": system},
+                                  {"role": "user", "content": "(앱을 열었다. 먼저 말을 걸어 줘)"}])
+    except Exception as error:
+        # 약속은 이미 '전달됨'으로 바뀌었으므로, 모델이 실패해도 정해진 문장으로 꼭 전한다.
+        # 전할 약속이 없으면 말 걸기를 건너뛴다. 아무것도 저장하지 않으니 다음에 앱을 열 때 다시 시도한다.
+        log("ERROR", "먼저 말 걸기 실패", error=type(error).__name__, reminders=len(due))
+        if not due:
+            return None
+        text = GREETING_FALLBACK
     saved = store.add_message(uid, "assistant", text, {"action": "greeting", "reminders": [r["id"] for r in due]})
     log("INFO", "먼저 말 걸기", reminders=len(due))
     return {"id": saved["id"], "text": text, "reminders": [r["text"] for r in due]}
