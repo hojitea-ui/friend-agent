@@ -160,9 +160,41 @@ class FakeLLM:
             yield text[i:i + 4]
 
 
-def make_llm(settings):
+def make_llm(settings, api_key=None):
+    """api_key 를 주면 그 키로 만든다(BYOK: 사용자 키로 요청 하나만 처리하고 버린다). 없으면 운영자 키."""
+    key = settings.api_key if api_key is None else api_key
     if settings.provider == "fake":
         return FakeLLM()
     if settings.provider == "claude":
-        return ClaudeLLM(settings.api_key, settings.model)
-    return OpenAICompatibleLLM(settings.api_key, settings.model, settings.base_url)
+        return ClaudeLLM(key, settings.model)
+    return OpenAICompatibleLLM(key, settings.model, settings.base_url)
+
+
+KEY_REJECTED = "API 키가 맞지 않거나 이 모델을 쓸 권한이 없어요. 키를 확인해 주세요."
+KEY_LIMITED = "이 키의 사용 한도에 닿았거나 요청이 너무 많아요. 잠시 뒤 다시 보내 주세요."
+
+
+def provider_status(error):
+    """제공사가 돌려준 HTTP 상태 코드. 제공사 응답이 아닌 오류(시간 초과 등)는 None."""
+    status = getattr(error, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def provider_error_notice(error):
+    """제공사가 요청을 거부한 이유를 정해진 문장으로 바꾼다. 해당하지 않으면 None.
+
+    오류 원문(str(error))은 쓰지 않는다. 제공사에 따라 원문에 키의 일부가 들어 있을 수 있다.
+    원문은 '키가 틀렸다'는 표시가 있는지 확인하는 데만 쓰고, 어디에도 내보내지 않는다.
+    """
+    status = provider_status(error)
+    if status in (401, 403):
+        return KEY_REJECTED
+    if status == 429:
+        return KEY_LIMITED
+    if status == 400:
+        # Gemini 는 틀린 키에 400 을 돌려준다. 문장은 SDK 오류의 body 에 있다.
+        # 예(2026-12 확인): {"error": {"code": 400, "message": "Please pass a valid API key", "status": "INVALID_ARGUMENT"}}
+        text = f"{error} {getattr(error, 'body', '')}".lower()
+        if "api_key_invalid" in text or "valid api key" in text or "api key not valid" in text:
+            return KEY_REJECTED
+    return None

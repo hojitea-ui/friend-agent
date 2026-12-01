@@ -24,6 +24,7 @@ PROVIDERS = {
 @dataclass
 class Settings:
     provider: str
+    byok: bool                # true 면 사용자가 보낸 키(X-User-LLM-Key)로만 모델을 부른다
     api_key: str
     model: str
     base_url: str | None
@@ -71,8 +72,10 @@ def load_settings():
     if provider not in PROVIDERS:
         stop(f"LLM_PROVIDER 값 '{provider}' 를 알 수 없어 앱을 시작하지 않습니다. openai, gemini, claude, fake 중 하나를 쓰세요.")
 
-    api_key = os.environ.get("LLM_API_KEY", "").strip()
-    if provider != "fake" and not api_key:
+    # BYOK: 사용자가 요청마다 자기 키를 보낸다. 운영자 키는 읽지도 않아서, 사용자 키가 없을 때 운영자 키로 넘어갈 길이 없다.
+    byok = env_flag("BYOK", False)
+    api_key = "" if byok else os.environ.get("LLM_API_KEY", "").strip()
+    if provider != "fake" and not byok and not api_key:
         stop("LLM_API_KEY 환경변수가 없어 앱을 시작하지 않습니다.")
 
     env = os.environ.get("ENV", "local").strip()
@@ -96,6 +99,7 @@ def load_settings():
     defaults = PROVIDERS[provider]
     settings = Settings(
         provider=provider,
+        byok=byok,
         api_key=api_key,
         model=os.environ.get("LLM_MODEL", "").strip() or defaults["model"],
         base_url=defaults["base_url"],
@@ -112,6 +116,6 @@ def load_settings():
         show_turn_panel=env_flag("SHOW_TURN_PANEL", env != "production"),
         ocr_enabled=env_flag("OCR_ENABLED", False),  # 사진 글자 읽기. tesseract 프로그램이 필요하다
     )
-    log("INFO", "앱을 시작합니다.", provider=settings.provider, model=settings.model, env=settings.env,
+    log("INFO", "앱을 시작합니다.", provider=settings.provider, model=settings.model, env=settings.env, byok=settings.byok,
         storage=settings.storage, auth=settings.auth, turn_panel=settings.show_turn_panel)
     return settings

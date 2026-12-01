@@ -12,23 +12,26 @@
 import html
 import json
 import os
+import re
 import time
 
-from fastapi import Depends, FastAPI, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app import agent, ocr, when
 from app.auth import Auth, User
 from app.config import ROOT, load_settings
-from app.llm import make_llm
+from app.llm import make_llm, provider_error_notice, provider_status
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, OPTIONS, build_persona, clean_character
+from app.safety import is_crisis
 from app.store.base import make_store
 from app.tools import CITIES
 
 settings = load_settings()  # 꼭 필요한 값이 없으면 여기서 종료한다
-llm = make_llm(settings)
+# BYOK 이면 운영자 키로 만든 공용 모델이 없다. 요청마다 사용자 키로 만든다(get_llm).
+llm = None if settings.byok else make_llm(settings)
 store = make_store(settings)
 current_user = Auth(settings)
 
@@ -49,9 +52,22 @@ async def not_ready_yet(request, call_next):
     return await call_next(request)
 
 
-def get_llm():
-    """테스트에서는 이 함수를 가짜 LLM을 돌려주는 함수로 바꿔 끼운다."""
-    return llm
+USER_KEY_PATTERN = re.compile(r"[\x21-\x7e]{8,200}")  # 공백 없는 영문·숫자·기호 8~200자
+NEED_KEY = "대화하려면 화면 위쪽 칸에 내 LLM API 키를 넣어 주세요. 키는 이 브라우저 탭에만 보관됩니다."
+
+
+def get_llm(user_key: str | None = Header(default=None, alias="X-User-LLM-Key")):
+    """요청에 쓸 모델. 테스트에서는 이 함수를 가짜 LLM을 돌려주는 함수로 바꿔 끼운다.
+
+    BYOK 이면 X-User-LLM-Key 헤더의 키로 이 요청에서만 쓸 모델을 만든다. 키가 없거나 형식이 이상하면 None.
+    운영자 키로 대신하지 않는다. 키는 저장하거나 로그에 남기지 않는다.
+    """
+    if not settings.byok:
+        return llm
+    key = (user_key or "").strip()
+    if not USER_KEY_PATTERN.fullmatch(key):
+        return None
+    return make_llm(settings, api_key=key)
 
 
 class ChatRequest(BaseModel):
@@ -96,7 +112,7 @@ def config():
             "supabase_url": settings.supabase_url if settings.auth == "supabase" else "",
             "supabase_publishable_key": settings.supabase_publishable_key if settings.auth == "supabase" else "",
             "google_login": settings.google_login, "show_turn_panel": settings.show_turn_panel,
-            "ocr_enabled": settings.ocr_enabled,
+            "ocr_enabled": settings.ocr_enabled, "byok": settings.byok,
             "options": OPTIONS, "cities": list(CITIES)}
 
 
@@ -159,19 +175,31 @@ def chat(req: ChatRequest, user: User = Depends(current_user), model=Depends(get
     if not message:
         raise HTTPException(400, "메시지가 비어 있습니다")
 
+    # 키가 없으면 안내만 보내고 메시지도 저장하지 않는다.
+    # 위기 표현은 예외: 정해진 안전 응답은 모델 없이 만들 수 있으니 키가 없어도 보낸다(run_turn ①).
+    if model is None and not is_crisis(message):
+        def need_key():
+            yield json.dumps({"type": "error", "code": "need_key", "message": NEED_KEY}, ensure_ascii=False) + "\n"
+        return StreamingResponse(need_key(), media_type="application/x-ndjson")
+
     def events():
         try:
             for event in agent.run_turn(message, user.id, model, store, settings.show_turn_panel):
                 yield json.dumps(event, ensure_ascii=False, default=str) + "\n"
         except Exception as error:
-            log("ERROR", "대화 처리 실패", error=type(error).__name__)
-            yield json.dumps({"type": "error", "message": "답을 만들지 못했어요. 잠시 뒤 다시 보내 주세요."}, ensure_ascii=False) + "\n"
+            # 오류 원문은 남기지 않는다(키의 일부가 들어 있을 수 있다). 종류와 상태 코드만.
+            notice = provider_error_notice(error)
+            log("ERROR", "대화 처리 실패", error=type(error).__name__, status=provider_status(error))
+            yield json.dumps({"type": "error", "code": "provider" if notice else "failed",
+                              "message": notice or "답을 만들지 못했어요. 잠시 뒤 다시 보내 주세요."}, ensure_ascii=False) + "\n"
 
     return StreamingResponse(events(), media_type="application/x-ndjson")
 
 
 @app.post("/api/greeting")
 def greeting(user: User = Depends(current_user), model=Depends(get_llm)):
+    if model is None:  # 키가 없으면 먼저 말 걸지 않는다. 약속도 '전달됨'으로 바꾸지 않고 남겨 둔다.
+        return {"greeting": None, "need_key": True}
     return {"greeting": agent.greet(user.id, model, store)}
 
 

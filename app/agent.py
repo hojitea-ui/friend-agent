@@ -13,6 +13,7 @@
 from datetime import timedelta
 
 from app import memory, when
+from app.llm import provider_error_notice, provider_status
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, build_persona
 from app.router import choose
@@ -125,10 +126,14 @@ def greet(uid, llm, store):
     except Exception as error:
         # 약속은 이미 '전달됨'으로 바뀌었으므로, 모델이 실패해도 정해진 문장으로 꼭 전한다.
         # 전할 약속이 없으면 말 걸기를 건너뛴다. 아무것도 저장하지 않으니 다음에 앱을 열 때 다시 시도한다.
-        log("ERROR", "먼저 말 걸기 실패", error=type(error).__name__, reminders=len(due))
+        # 제공사가 키를 거부했으면(틀린 키, 한도) 그 이유를 notice 로 화면에 알린다. 오류 원문은 쓰지 않는다.
+        notice = provider_error_notice(error)
+        log("ERROR", "먼저 말 걸기 실패", error=type(error).__name__, status=provider_status(error), reminders=len(due))
         if not due:
-            return None
+            return {"notice": notice} if notice else None
         text = GREETING_FALLBACK
+    else:
+        notice = None
     saved = store.add_message(uid, "assistant", text, {"action": "greeting", "reminders": [r["id"] for r in due]})
     log("INFO", "먼저 말 걸기", reminders=len(due))
-    return {"id": saved["id"], "text": text, "reminders": [r["text"] for r in due]}
+    return {"id": saved["id"], "text": text, "reminders": [r["text"] for r in due], "notice": notice}
