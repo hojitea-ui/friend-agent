@@ -44,6 +44,7 @@ body.has-banner .app{height:calc(100dvh - 32px)}
 .nav .count{margin-left:auto;font-size:12px;color:var(--ink-3);font-weight:500}
 .account{margin-top:auto;border-top:1px solid var(--line);padding-top:14px;font-size:13px;color:var(--ink-2);display:flex;flex-direction:column;gap:8px}
 .account .id{display:flex;align-items:center;gap:6px}
+.build{font-size:12px;color:var(--ink-3);font-variant-numeric:tabular-nums}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ink-3);display:inline-block}
 .dot.on{background:var(--ok)}
 .btn{border:1px solid var(--line-2);background:#fff;border-radius:10px;padding:8px 12px;font-weight:600;font-size:14px}
@@ -222,6 +223,7 @@ textarea.input{min-height:80px;resize:vertical}
       <button data-view="memory">🧠 기억과 약속 <span class="count" id="memCount"></span></button>
     </nav>
     <div class="account" id="account"></div>
+    <div class="build" id="build" hidden></div>
   </aside>
   <div class="scrim" id="scrim"></div>
 
@@ -720,7 +722,21 @@ $("#deleteAll").onclick = async () => {
   await api("/api/data", {method: "DELETE"}); location.reload();
 };
 
+// ── 배포 버전 표시 ───────────────────────────────────────────
+// /version 의 커밋 앞 7자리를 왼쪽 아래에 보여 준다. 로그인과 따로 돌아서, 로그인이 실패해도 보인다.
+async function paintBuild() {
+  try {
+    const v = await (await fetch("/version")).json();
+    const commit = String(v.commit || "local");
+    const el = $("#build");
+    el.textContent = `배포 버전 ${commit === "local" ? "local" : commit.slice(0, 7)}`;
+    el.title = `${v.revision || ""} · ${commit}`;
+    el.hidden = false;
+  } catch { /* 버전을 못 읽어도 화면은 그대로 쓴다 */ }
+}
+
 // ── 시작 ─────────────────────────────────────────────────────
+paintBuild();
 (async () => {
   cfg = await (await fetch("/api/config")).json();
   options = cfg.options;
