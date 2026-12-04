@@ -1,0 +1,36 @@
+# 이미지에 넣지 않을 파일 목록이다. 실행에 필요한 것은 app/, static/, requirements.txt 뿐이다.
+
+# 비밀값과 내 컴퓨터 전용 파일
+.env
+.venv/
+.claude/
+
+# git 과 GitHub 설정
+.git/
+.github/
+.gitignore
+.gcloudignore
+
+# 파이썬 캐시
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+
+# 테스트와 개발 도구
+tests/
+pytest.ini
+requirements-dev.txt
+load_test.py
+
+# 문서와 실습 재료
+docs/
+hello/
+scripts/
+starter/
+supabase/
+data/eval/
+data/samples/
+
+# 이미지 설정 파일 자신
+Dockerfile
+.dockerignore
