@@ -70,6 +70,8 @@ jobs:
           env_vars: |
             COMMIT_SHA=${{ env.COMMIT }}
             ENV=${{ vars.ENV }}
+          no_traffic: true   # 새 리비전은 트래픽 0%로 올린다(블루그린)
+          tag: green         # 새 리비전에 green 태그 URL을 붙인다
           flags: --service-account=${{ vars.RUNTIME_SA }} --startup-probe=httpGet.path=/health,periodSeconds=5,failureThreshold=12,timeoutSeconds=2
 
       - name: 배포 결과
