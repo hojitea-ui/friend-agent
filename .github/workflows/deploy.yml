@@ -74,6 +74,30 @@ jobs:
           tag: green         # 새 리비전에 green 태그 URL을 붙인다
           flags: --service-account=${{ vars.RUNTIME_SA }} --startup-probe=httpGet.path=/health,periodSeconds=5,failureThreshold=12,timeoutSeconds=2
 
+      # 전환 전에 트래픽 0%인 새 리비전만 태그 URL로 확인한다. 실패하면 여기서 워크플로가 멈춘다.
+      - name: 스모크 테스트 (태그 URL)
+        env:
+          TAG_URL: ${{ steps.deploy.outputs.url }}
+          EXPECTED_COMMIT: ${{ env.COMMIT }}
+        run: |
+          case "$TAG_URL" in
+            https://green---*) ;;
+            *) echo "태그 URL이 아닙니다: '$TAG_URL' (서비스 주소로 검사하면 이전 리비전이 대답한다)"; exit 1 ;;
+          esac
+          echo "확인 주소 $TAG_URL, 기대 커밋 $EXPECTED_COMMIT"
+          for i in $(seq 1 12); do
+            HEALTH=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$TAG_URL/health") || true
+            COMMIT_SEEN=$(curl -s --max-time 5 "$TAG_URL/version" | jq -r '.commit // empty' 2>/dev/null) || true
+            echo "[$i/12] /health=$HEALTH /version commit=${COMMIT_SEEN:-읽지 못함}"
+            if [ "$HEALTH" = "200" ] && [ "$COMMIT_SEEN" = "$EXPECTED_COMMIT" ]; then
+              echo "스모크 테스트 통과"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "스모크 테스트 실패: 12번 물어봐도 /health 200 과 이번 커밋을 함께 받지 못했습니다"
+          exit 1
+
       - name: 배포 결과
         run: |
           echo "배포된 주소 ${{ steps.deploy.outputs.url }}"
