@@ -70,7 +70,47 @@ jobs:
           env_vars: |
             COMMIT_SHA=${{ env.COMMIT }}
             ENV=${{ vars.ENV }}
+          no_traffic: true   # 새 리비전은 트래픽 0%로 올린다(블루그린)
+          tag: green         # 새 리비전에 green 태그 URL을 붙인다
           flags: --service-account=${{ vars.RUNTIME_SA }} --startup-probe=httpGet.path=/health,periodSeconds=5,failureThreshold=12,timeoutSeconds=2
+
+      # 전환 전에 트래픽 0%인 새 리비전만 태그 URL로 확인한다. 실패하면 여기서 워크플로가 멈춘다.
+      - name: 스모크 테스트 (태그 URL)
+        env:
+          TAG_URL: ${{ steps.deploy.outputs.url }}
+          EXPECTED_COMMIT: ${{ env.COMMIT }}
+        run: |
+          case "$TAG_URL" in
+            https://green---*) ;;
+            *) echo "태그 URL이 아닙니다: '$TAG_URL' (서비스 주소로 검사하면 이전 리비전이 대답한다)"; exit 1 ;;
+          esac
+          echo "확인 주소 $TAG_URL, 기대 커밋 $EXPECTED_COMMIT"
+          for i in $(seq 1 12); do
+            HEALTH=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$TAG_URL/health") || true
+            COMMIT_SEEN=$(curl -s --max-time 5 "$TAG_URL/version" | jq -r '.commit // empty' 2>/dev/null) || true
+            echo "[$i/12] /health=$HEALTH /version commit=${COMMIT_SEEN:-읽지 못함}"
+            if [ "$HEALTH" = "200" ] && [ "$COMMIT_SEEN" = "$EXPECTED_COMMIT" ]; then
+              echo "스모크 테스트 통과"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "스모크 테스트 실패: 12번 물어봐도 /health 200 과 이번 커밋을 함께 받지 못했습니다"
+          exit 1
+
+      # 스모크 테스트를 통과했을 때만 실행된다(앞 단계가 실패하면 건너뛴다). green 태그 리비전으로 100%를 한 번에 옮긴다.
+      - name: 전환 (green 100%)
+        env:
+          SERVICE: ${{ vars.SERVICE }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          traffic() {
+            gcloud run services describe "$SERVICE" --region us-central1 --project "$PROJECT" --format=json \
+              | jq -r '[.status.traffic[] | select((.percent // 0) > 0) | "\(.revisionName)=\(.percent)%"] | join(", ")'
+          }
+          echo "전환 전 트래픽(롤백할 곳): $(traffic)"
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --project "$PROJECT" --to-tags green=100
+          echo "전환 뒤 트래픽: $(traffic)"
 
       - name: 배포 결과
         run: |
