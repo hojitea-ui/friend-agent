@@ -98,6 +98,20 @@ jobs:
           echo "스모크 테스트 실패: 12번 물어봐도 /health 200 과 이번 커밋을 함께 받지 못했습니다"
           exit 1
 
+      # 스모크 테스트를 통과했을 때만 실행된다(앞 단계가 실패하면 건너뛴다). green 태그 리비전으로 100%를 한 번에 옮긴다.
+      - name: 전환 (green 100%)
+        env:
+          SERVICE: ${{ vars.SERVICE }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          traffic() {
+            gcloud run services describe "$SERVICE" --region us-central1 --project "$PROJECT" --format=json \
+              | jq -r '[.status.traffic[] | select((.percent // 0) > 0) | "\(.revisionName)=\(.percent)%"] | join(", ")'
+          }
+          echo "전환 전 트래픽(롤백할 곳): $(traffic)"
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --project "$PROJECT" --to-tags green=100
+          echo "전환 뒤 트래픽: $(traffic)"
+
       - name: 배포 결과
         run: |
           echo "배포된 주소 ${{ steps.deploy.outputs.url }}"
