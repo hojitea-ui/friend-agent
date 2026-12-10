@@ -1,0 +1,79 @@
+# production(friend-agent)의 트래픽 100%를 입력한 리비전으로 되돌린다.
+# Actions 탭 > rollback > Run workflow 버튼으로만 실행한다. production 승인은 거치지 않는다.
+# 되돌릴 리비전 이름은 배포 로그의 "전환 전 트래픽(롤백할 곳)" 줄이나 Cloud Run 리비전 탭에서 찾는다.
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "되돌아갈 리비전 이름 (예: friend-agent-00031-roh)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    env:
+      SERVICE: friend-agent # production 서비스. 승인(environment)을 거치지 않으므로 환경 변수 vars.SERVICE 대신 직접 적는다
+      PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      REVISION: ${{ inputs.revision }}
+    steps:
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      # 입력값이 production 리비전 이름 모양인지, 실제로 friend-agent 서비스의 리비전인지 확인한다.
+      - name: 리비전 이름 확인
+        run: |
+          if ! echo "$REVISION" | grep -Eq '^friend-agent-[0-9]{5}-[a-z0-9]{3}$'; then
+            echo "리비전 이름 모양이 아닙니다: '$REVISION' (예: friend-agent-00031-roh)"; exit 1
+          fi
+          OWNER=$(gcloud run revisions describe "$REVISION" --region us-central1 --project "$PROJECT" \
+            --format='value(metadata.labels."serving.knative.dev/service")') || true
+          if [ "$OWNER" != "$SERVICE" ]; then
+            echo "$SERVICE 서비스의 리비전을 찾지 못했습니다: '$REVISION'"; exit 1
+          fi
+          echo "되돌아갈 리비전 $REVISION"
+
+      # 트래픽은 그대로 두고 되돌아갈 리비전에 rollback 태그만 붙인 뒤, 태그 URL의 /health 를 묻는다.
+      # Cloud Run은 롤백할 때 리비전이 준비됐는지 먼저 보지 않으므로 여기서 확인한다. 식어 있던 인스턴스도 이때 켜진다.
+      - name: 되돌아갈 리비전 확인 (태그 URL)
+        run: |
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --project "$PROJECT" \
+            --update-tags rollback="$REVISION"
+          TAG_URL=$(gcloud run services describe "$SERVICE" --region us-central1 --project "$PROJECT" --format=json \
+            | jq -r '.status.traffic[] | select(.tag == "rollback") | .url')
+          echo "확인 주소 $TAG_URL"
+          for i in $(seq 1 12); do
+            HEALTH=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$TAG_URL/health") || true
+            echo "[$i/12] /health=$HEALTH"
+            if [ "$HEALTH" = "200" ]; then
+              echo "확인 통과"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "확인 실패: 12번 물어봐도 /health 200 을 받지 못했습니다. 트래픽은 옮기지 않았습니다"
+          exit 1
+
+      # 앞 단계를 통과했을 때만 실행된다. 트래픽 100%를 그 리비전으로 옮기고 전후 트래픽과 /version 을 남긴다.
+      - name: 롤백 (100%)
+        run: |
+          traffic() {
+            gcloud run services describe "$SERVICE" --region us-central1 --project "$PROJECT" --format=json \
+              | jq -r '[.status.traffic[] | select((.percent // 0) > 0) | "\(.revisionName)=\(.percent)%"] | join(", ")'
+          }
+          echo "롤백 전 트래픽: $(traffic)"
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --project "$PROJECT" \
+            --to-revisions "$REVISION"=100
+          echo "롤백 뒤 트래픽: $(traffic)"
+          URL=$(gcloud run services describe "$SERVICE" --region us-central1 --project "$PROJECT" --format='value(status.url)')
+          echo "서비스 주소 /version: $(curl -s --max-time 10 "$URL/version")"
