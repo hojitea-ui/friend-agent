@@ -98,8 +98,10 @@ jobs:
           echo "스모크 테스트 실패: 12번 물어봐도 /health 200 과 이번 커밋을 함께 받지 못했습니다"
           exit 1
 
-      # 스모크 테스트를 통과했을 때만 실행된다(앞 단계가 실패하면 건너뛴다). green 태그 리비전으로 100%를 한 번에 옮긴다.
-      - name: 전환 (green 100%)
+      # 스모크 테스트를 통과했을 때만 실행된다(앞 단계가 실패하면 건너뛴다). green 태그 리비전으로 트래픽을 옮긴다.
+      # 한 번에 100%를 옮기면 production(인스턴스 최대 2)에서 새 인스턴스가 켜지는 약 10초 동안 요청이 기다려
+      # 실패가 났다(12-10). 10%를 먼저 보내고 30초 기다린 뒤 100%로 옮긴다.
+      - name: 전환 (green 10% → 100%)
         env:
           SERVICE: ${{ vars.SERVICE }}
           PROJECT: ${{ vars.GCP_PROJECT_ID }}
@@ -109,6 +111,9 @@ jobs:
               | jq -r '[.status.traffic[] | select((.percent // 0) > 0) | "\(.revisionName)=\(.percent)%"] | join(", ")'
           }
           echo "전환 전 트래픽(롤백할 곳): $(traffic)"
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --project "$PROJECT" --to-tags green=10
+          echo "10% 뒤 트래픽: $(traffic)"
+          sleep 30
           gcloud run services update-traffic "$SERVICE" --region us-central1 --project "$PROJECT" --to-tags green=100
           echo "전환 뒤 트래픽: $(traffic)"
 
