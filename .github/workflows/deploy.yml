@@ -121,3 +121,27 @@ jobs:
         run: |
           echo "배포된 주소 ${{ steps.deploy.outputs.url }}"
           echo "배포한 이미지 $IMAGE"
+
+      # 앞 단계가 성공하든 실패하든 마지막에 Discord로 결과를 알린다(if: always()).
+      # 웹훅 URL은 저장소 시크릿 DISCORD_WEBHOOK_URL 에서 이름으로만 읽는다. 알림이 실패해도 배포 결과는 바뀌지 않는다.
+      - name: 알림 (Discord)
+        if: always()
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          STATUS: ${{ job.status }}
+          DEPLOY_ENV: ${{ vars.ENV }}
+          SHORT_COMMIT: ${{ env.COMMIT || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "DISCORD_WEBHOOK_URL 시크릿이 없어 알림을 건너뜁니다"
+            exit 0
+          fi
+          if [ "$STATUS" = "success" ]; then
+            TEXT="✅ 배포 성공 ($DEPLOY_ENV) 커밋 ${SHORT_COMMIT:0:7}"
+          else
+            TEXT="❌ 배포 실패 ($DEPLOY_ENV) 커밋 ${SHORT_COMMIT:0:7}. 멈춘 단계와 트래픽은 실행 링크에서 확인"
+          fi
+          jq -n --arg content "$TEXT"$'\n'"$RUN_URL" '{content: $content, allowed_mentions: {parse: []}}' \
+            | curl -fsS --max-time 10 -H "Content-Type: application/json" -d @- "$WEBHOOK" \
+            && echo "알림 보냄: $TEXT" || echo "알림 보내기 실패(배포 결과와는 무관)"

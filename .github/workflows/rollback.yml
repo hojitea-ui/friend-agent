@@ -77,3 +77,25 @@ jobs:
           echo "롤백 뒤 트래픽: $(traffic)"
           URL=$(gcloud run services describe "$SERVICE" --region us-central1 --project "$PROJECT" --format='value(status.url)')
           echo "서비스 주소 /version: $(curl -s --max-time 10 "$URL/version")"
+
+      # 앞 단계가 성공하든 실패하든 마지막에 Discord로 결과를 알린다(if: always()).
+      # 이 작업은 환경(승인)을 거치지 않으므로 웹훅 URL은 저장소 시크릿 DISCORD_WEBHOOK_URL 에서 읽는다.
+      - name: 알림 (Discord)
+        if: always()
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "DISCORD_WEBHOOK_URL 시크릿이 없어 알림을 건너뜁니다"
+            exit 0
+          fi
+          if [ "$STATUS" = "success" ]; then
+            TEXT="↩️ 롤백 성공 (production) → $REVISION"
+          else
+            TEXT="⚠️ 롤백 실패 (production) → $REVISION. 멈춘 단계와 트래픽은 실행 링크에서 확인"
+          fi
+          jq -n --arg content "$TEXT"$'\n'"$RUN_URL" '{content: $content, allowed_mentions: {parse: []}}' \
+            | curl -fsS --max-time 10 -H "Content-Type: application/json" -d @- "$WEBHOOK" \
+            && echo "알림 보냄: $TEXT" || echo "알림 보내기 실패(롤백 결과와는 무관)"
