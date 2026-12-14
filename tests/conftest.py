@@ -5,5 +5,7 @@
 import os
 
 # 내 컴퓨터의 .env 값이 테스트에 섞이지 않도록 기능 스위치도 여기서 고정한다(앱은 이미 있는 환경변수를 .env로 덮어쓰지 않는다).
-os.environ.update({"LLM_PROVIDER": "fake", "LLM_API_KEY": "", "STORAGE": "memory", "AUTH": "none", "OCR_ENABLED": "false"})
+os.environ.update({"LLM_PROVIDER": "fake", "LLM_API_KEY": "", "STORAGE": "memory", "AUTH": "none", "OCR_ENABLED": "false",
+                   # .env 에 Langfuse 키가 있어도 테스트는 트레이스를 보내지 않는다(계측 꺼짐)
+                   "LANGFUSE_PUBLIC_KEY": "", "LANGFUSE_SECRET_KEY": ""})
 os.environ.setdefault("ENV", "test")

@@ -10,10 +10,10 @@
 
 결과는 이벤트(dict)로 하나씩 내보낸다. show_panel 이 꺼져 있으면(production) 개발용 이벤트는 아예 만들지 않는다.
 """
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
-from app import memory, when
-from app.llm import provider_error_notice, provider_status
+from app import memory, tracing, when
+from app.llm import last_call, provider_error_notice, provider_status, reset_last_call
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, build_persona
 from app.router import choose
@@ -38,6 +38,25 @@ def system_prompt(character, now, location, memories, summary, tool_lines=(), cl
 
 
 def run_turn(message, uid, llm, store, show_panel):
+    """한 턴을 Langfuse 트레이스(chat-turn) 하나로 남긴다. 단계는 _turn 안에서 이 트레이스 아래에 붙는다."""
+    trace = tracing.start_trace("chat-turn", uid, input=message)
+    result = {}
+    try:
+        yield from _turn(message, uid, llm, store, show_panel, trace, result)
+    except GeneratorExit:  # 화면이 응답을 끝까지 받지 않고 닫힘
+        raise
+    except BaseException as error:
+        trace.update(level="ERROR", status_message=type(error).__name__)  # 오류 원문은 남기지 않는다
+        raise
+    finally:
+        # 트레이스(가장 바깥 관찰 단위)의 metadata: 커밋, 고른 도구, 확신도, 안전 응답 여부, 메시지 ID
+        trace.update(output=result.get("reply"),
+                     metadata={**getattr(trace, "metadata", {}), "message_id": result.get("message_id")})
+        trace.end()
+
+
+def _turn(message, uid, llm, store, show_panel, trace, result):
+    model_name = getattr(llm, "model", None)
     settings = store.get_settings(uid)
     character = store.get_character(uid) or DEFAULT_CHARACTER
     now = when.now_in(settings["timezone"])
@@ -46,19 +65,36 @@ def run_turn(message, uid, llm, store, show_panel):
     store.add_message(uid, "user", message)
 
     # ① 위기 표현
-    if is_crisis(message):
+    crisis = is_crisis(message)
+    # 안전 응답 여부를 속성으로 먼저 정해 두고 safety 단계를 남긴다(안전 응답이면 뒤에 다른 단계가 없다)
+    trace.add(tags=["safety"] if crisis else [], crisis=crisis)
+    with tracing.step(trace, "safety", input=message) as obs:
+        obs.update(output={"crisis": crisis})
+    if crisis:
         guards = ["위기 표현이 있어 캐릭터 설정과 상관없이 정해진 안전 응답을 보냈습니다."]
         if show_panel:
             yield {"type": "turn", "tools": [], "confidence": None, "reason": "", "decided_by": "rule",
                    "action": "safety", "guards": guards}
         yield {"type": "delta", "text": CRISIS_REPLY}
-        saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards})
+        saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards,
+                                                                   "trace_id": trace.trace_id})
+        result.update(reply=CRISIS_REPLY, message_id=saved["id"])
         log("WARNING", "위기 표현 안전 응답")
         yield {"type": "done", "message_id": saved["id"]}
         return
 
-    # ② 도구 선택
-    choice = choose(message, history, now, settings["location"], llm)
+    # ② 도구 선택(규칙이 정하면 모델을 부르지 않아 토큰 0. decided_by 로 구분한다)
+    reset_last_call()
+    with tracing.step(trace, "choose-tools", as_type="generation", model=model_name) as obs:
+        choice = choose(message, history, now, settings["location"], llm)
+        picked = {"tools": choice.tools, "confidence": choice.confidence, "decided_by": choice.decided_by,
+                  "action": choice.action, "reason": choice.reason, "guards": choice.guards}
+        obs.update(**tracing.generation_fields(last_call(), model_name), output=picked,
+                   metadata={"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
+                             "decided_by": choice.decided_by, "action": choice.action})
+    tool_names = [t["name"] for t in choice.tools]
+    trace.add(tags=tool_names, tools=",".join(tool_names) or "none", confidence=round(choice.confidence, 2),
+              decided_by=choice.decided_by)
     if show_panel:
         yield {"type": "turn", "tools": [{"name": t["name"], "label": TOOLS[t["name"]]["label"], "args": t["args"]}
                                          for t in choice.tools],
@@ -67,7 +103,13 @@ def run_turn(message, uid, llm, store, show_panel):
 
     # ③ 도구 실행
     ctx = Context(store, uid, settings["location"], settings["timezone"])
-    results = [run_tool(t["name"], t["args"], ctx) for t in choice.tools]
+    results = []
+    for t in choice.tools:
+        with tracing.step(trace, f"tool:{t['name']}", input=t["args"]) as obs:
+            r = run_tool(t["name"], t["args"], ctx)
+            obs.update(output={"ok": r.ok, "summary": r.summary, "data": r.data}, metadata={"ok": r.ok},
+                       **({} if r.ok else {"level": "WARNING", "status_message": "도구 실패"}))
+        results.append(r)
     for r in results:
         if show_panel:
             yield {"type": "tool", "name": r.name, "label": TOOLS[r.name]["label"], "ok": r.ok,
@@ -82,17 +124,35 @@ def run_turn(message, uid, llm, store, show_panel):
         yield {"type": "context", "memories": [m["text"] for m in memories],
                "summary": summary["text"] if summary else None, "recent_messages": len(history)}
     reply = ""
-    for chunk in llm.chat_stream([{"role": "system", "content": system}, *history, {"role": "user", "content": message}]):
-        reply += chunk
-        yield {"type": "delta", "text": chunk}
+    sent = [{"role": "system", "content": system}, *history, {"role": "user", "content": message}]
+    reset_last_call()
+    with tracing.step(trace, "reply", as_type="generation", model=model_name, input=sent) as obs:
+        for chunk in llm.chat_stream(sent):
+            if not reply:  # 첫 글자가 나온 시각. 사용자가 기다린 시간은 여기까지다
+                obs.update(completion_start_time=datetime.now(timezone.utc))
+            reply += chunk
+            yield {"type": "delta", "text": chunk}
+        obs.update(**tracing.generation_fields(last_call(), model_name), output=reply)
+    # trace_id: 화면의 좋아요·별로예요·신고를 이 턴의 트레이스 점수로 붙일 때 서버가 꺼내 쓴다(계측이 꺼져 있으면 None)
     meta = {"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
-            "action": choice.action, "guards": choice.guards}
+            "action": choice.action, "guards": choice.guards, "trace_id": trace.trace_id}
     saved = store.add_message(uid, "assistant", reply, meta)
+    result.update(reply=reply, message_id=saved["id"])
 
     # ⑤ 기억 정리
     yield {"type": "memory_start"}
-    changes = memory.update_memories(store, uid, message, reply, now, llm)
-    memory.maybe_summarize(store, uid, llm)
+    reset_last_call()
+    with tracing.step(trace, "memory-update", as_type="generation", model=model_name) as obs:
+        changes = memory.update_memories(store, uid, message, reply, now, llm)
+        obs.update(**tracing.generation_fields(last_call(), model_name),
+                   output={k: [m["text"] for m in v] for k, v in changes.items()})
+    if memory.summary_due(store, uid):  # 요약할 때만 남긴다(요약되지 않은 메시지가 SUMMARIZE_AFTER 개를 넘을 때)
+        reset_last_call()
+        with tracing.step(trace, "memory-summary", as_type="generation", model=model_name) as obs:
+            memory.maybe_summarize(store, uid, llm)
+            summary = store.get_summary(uid)
+            obs.update(**tracing.generation_fields(last_call(), model_name),
+                       output={"merged_messages": memory.SUMMARIZE_BATCH, "summary": summary["text"] if summary else None})
     yield {"type": "memory", "added": [m["text"] for m in changes["added"]],
            "updated": [m["text"] for m in changes["updated"]], "removed": [m["text"] for m in changes["removed"]]}
     yield {"type": "done", "message_id": saved["id"]}
@@ -120,10 +180,15 @@ def greet(uid, llm, store):
     if not last:
         guide.append("처음 만난 사이다. 이름을 넣어 짧게 자기소개를 한다.")
     system += "\n\n[먼저 말 걸기]\n" + " ".join(guide)
+    # 먼저 말 걸기는 /api/greeting 이라는 따로 된 요청이라 트레이스(greeting)도 따로 남긴다. 모델 호출 하나라 generation 으로.
+    model_name = getattr(llm, "model", None)
+    reset_last_call()
+    trace = tracing.start_trace("greeting", uid, as_type="generation", model=model_name, metadata={"reminders": len(due)})
     try:
         text = llm.complete_text([{"role": "system", "content": system},
                                   {"role": "user", "content": "(앱을 열었다. 먼저 말을 걸어 줘)"}])
     except Exception as error:
+        trace.update(level="ERROR", status_message=type(error).__name__)  # 오류 원문은 남기지 않는다
         # 약속은 이미 '전달됨'으로 바뀌었으므로, 모델이 실패해도 정해진 문장으로 꼭 전한다.
         # 전할 약속이 없으면 말 걸기를 건너뛴다. 아무것도 저장하지 않으니 다음에 앱을 열 때 다시 시도한다.
         # 제공사가 키를 거부했으면(틀린 키, 한도) 그 이유를 notice 로 화면에 알린다. 오류 원문은 쓰지 않는다.
@@ -134,6 +199,11 @@ def greet(uid, llm, store):
         text = GREETING_FALLBACK
     else:
         notice = None
-    saved = store.add_message(uid, "assistant", text, {"action": "greeting", "reminders": [r["id"] for r in due]})
+    finally:
+        call = last_call()
+        trace.update(**tracing.generation_fields(call, model_name), **({"output": call["output"]} if call else {}))
+        trace.end()
+    saved = store.add_message(uid, "assistant", text, {"action": "greeting", "reminders": [r["id"] for r in due],
+                                                       "trace_id": trace.trace_id})
     log("INFO", "먼저 말 걸기", reminders=len(due))
     return {"id": saved["id"], "text": text, "reminders": [r["text"] for r in due], "notice": notice}
