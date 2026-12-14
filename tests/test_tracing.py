@@ -103,3 +103,47 @@ def test_every_observation_gets_user_session_version(monkeypatch):
         assert s.attributes["langfuse.environment"] == "test"
         assert "langfuse.version" in s.attributes
     assert any(list(s.attributes.get("langfuse.trace.tags", [])) == ["safety"] for s in spans)
+
+
+def last_reply_id():
+    r = client.post("/api/chat", json={"message": "오늘 좀 지쳤어"})
+    return next(json.loads(line)["message_id"] for line in r.text.splitlines() if json.loads(line)["type"] == "done")
+
+
+class ScoreRecorder(Recorder):
+    def __init__(self, log):
+        super().__init__(log)
+        self.scores = []
+
+    def create_score(self, **fields):
+        self.scores.append(fields)
+
+
+def test_feedback_and_report_become_scores_on_the_reply_trace(monkeypatch):
+    rec = ScoreRecorder([])
+    monkeypatch.setattr(tracing, "_client", rec)
+    monkeypatch.setattr(Recorder, "trace_id", "trace-abc", raising=False)  # 관찰 단위의 트레이스 ID
+    message_id = last_reply_id()
+
+    assert client.post("/api/feedback", json={"message_id": message_id, "value": "down"}).status_code == 200
+    assert client.post("/api/report", json={"message_id": message_id, "reason": "내 번호 010-1234-5678 이 나옴"}).status_code == 200
+    feedback, report = rec.scores
+    assert feedback == {"trace_id": "trace-abc", "name": "user-feedback", "value": 0, "data_type": "BOOLEAN", "comment": None}
+    assert report["name"] == "report" and report["value"] == 1 and report["data_type"] == "BOOLEAN"
+    assert "010-1234-5678" not in report["comment"] and "[전화번호]" in report["comment"]
+
+
+def test_cannot_score_someone_elses_message():
+    from app.main import store
+
+    other = store.add_message("other-user", "assistant", "남의 답", {"trace_id": "trace-other"})
+    assert client.post("/api/feedback", json={"message_id": other["id"], "value": "up"}).status_code == 404
+    assert client.post("/api/report", json={"message_id": other["id"], "reason": ""}).status_code == 404
+    assert client.post("/api/feedback", json={"message_id": 999999, "value": "up"}).status_code == 404
+
+
+def test_feedback_without_langfuse_keys_still_ok():
+    assert not tracing.enabled()
+    message_id = last_reply_id()
+    assert client.post("/api/feedback", json={"message_id": message_id, "value": "up"}).json() == {"ok": True}
+    assert client.post("/api/feedback", json={"message_id": message_id, "value": "maybe"}).status_code == 422
