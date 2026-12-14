@@ -14,6 +14,7 @@ import json
 import os
 import re
 import time
+from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -84,6 +85,11 @@ class SettingsRequest(BaseModel):
 class ReportRequest(BaseModel):
     message_id: int
     reason: str = ""
+
+
+class FeedbackRequest(BaseModel):
+    message_id: int
+    value: Literal["up", "down"]  # 좋아요, 별로예요
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -219,10 +225,33 @@ async def read_photo(photo: UploadFile, user: User = Depends(current_user)):
         raise HTTPException(500, str(error)) from error
 
 
+def own_reply(user, message_id):
+    """로그인한 사용자의 캐릭터 답인지 서버에서 확인한다. 남의 메시지나 없는 메시지면 404(있는지도 알려 주지 않는다)."""
+    m = store.get_message(user.id, message_id)
+    if not m or m["role"] != "assistant":
+        raise HTTPException(404, "메시지를 찾을 수 없습니다")
+    return m
+
+
+@app.post("/api/feedback")
+def feedback(req: FeedbackRequest, user: User = Depends(current_user)):
+    """좋아요, 별로예요를 그 답을 만든 트레이스의 점수(user-feedback: 1, 0)로 보낸다."""
+    m = own_reply(user, req.message_id)
+    scored = tracing.score(m["meta"].get("trace_id"), "user-feedback", 1 if req.value == "up" else 0)
+    if scored:
+        tracing.flush()  # 응답을 돌려주기 전에 보낸다
+    log("INFO", "답변 반응", value=req.value, scored=scored)
+    return {"ok": True}
+
+
 @app.post("/api/report")
 def report(req: ReportRequest, user: User = Depends(current_user)):
-    # 지금은 로그로만 남긴다. 관측 도구를 붙이면 그 도구의 점수로 보낸다.
-    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason))
+    """신고. 로그에는 사유 길이만 남기고, 사유 원문은 Langfuse 점수(report: 1)의 comment 로만 보낸다(가린 뒤)."""
+    m = own_reply(user, req.message_id)
+    scored = tracing.score(m["meta"].get("trace_id"), "report", 1, comment=req.reason.strip() or None)
+    if scored:
+        tracing.flush()
+    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason), scored=scored)
     return {"ok": True}
 
 

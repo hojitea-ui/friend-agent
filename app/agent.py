@@ -76,7 +76,8 @@ def _turn(message, uid, llm, store, show_panel, trace, result):
             yield {"type": "turn", "tools": [], "confidence": None, "reason": "", "decided_by": "rule",
                    "action": "safety", "guards": guards}
         yield {"type": "delta", "text": CRISIS_REPLY}
-        saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards})
+        saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards,
+                                                                   "trace_id": trace.trace_id})
         result.update(reply=CRISIS_REPLY, message_id=saved["id"])
         log("WARNING", "위기 표현 안전 응답")
         yield {"type": "done", "message_id": saved["id"]}
@@ -132,8 +133,9 @@ def _turn(message, uid, llm, store, show_panel, trace, result):
             reply += chunk
             yield {"type": "delta", "text": chunk}
         obs.update(**tracing.generation_fields(last_call(), model_name), output=reply)
+    # trace_id: 화면의 좋아요·별로예요·신고를 이 턴의 트레이스 점수로 붙일 때 서버가 꺼내 쓴다(계측이 꺼져 있으면 None)
     meta = {"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
-            "action": choice.action, "guards": choice.guards}
+            "action": choice.action, "guards": choice.guards, "trace_id": trace.trace_id}
     saved = store.add_message(uid, "assistant", reply, meta)
     result.update(reply=reply, message_id=saved["id"])
 
@@ -201,6 +203,7 @@ def greet(uid, llm, store):
         call = last_call()
         trace.update(**tracing.generation_fields(call, model_name), **({"output": call["output"]} if call else {}))
         trace.end()
-    saved =store.add_message(uid, "assistant", text, {"action": "greeting", "reminders": [r["id"] for r in due]})
+    saved = store.add_message(uid, "assistant", text, {"action": "greeting", "reminders": [r["id"] for r in due],
+                                                       "trace_id": trace.trace_id})
     log("INFO", "먼저 말 걸기", reminders=len(due))
     return {"id": saved["id"], "text": text, "reminders": [r["text"] for r in due], "notice": notice}

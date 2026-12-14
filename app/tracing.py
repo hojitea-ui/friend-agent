@@ -69,6 +69,10 @@ class _Off:
     def add(self, *args, **kwargs):
         return self
 
+    @property
+    def trace_id(self):
+        return None
+
 
 OFF = _Off()
 _client = None
@@ -145,6 +149,11 @@ class Trace:
         self.obs.end(**kwargs)
         return self
 
+    @property
+    def trace_id(self):
+        """이 트레이스의 ID. 답을 저장할 때 메시지 meta 에 넣어 두면 화면의 반응을 이 트레이스의 점수로 붙일 수 있다."""
+        return getattr(self.obs, "trace_id", None)
+
     def add(self, tags=(), **metadata):
         """이 뒤에 만드는 관찰 단위에 붙일 태그와 metadata 를 더한다(예: 고른 도구, 확신도, 안전 응답).
 
@@ -188,6 +197,23 @@ def generation_fields(call, model):
         return {"model": model, "usage_details": {"input": 0, "output": 0}}
     return {"model": call["model"], "input": call["input"],
             "usage_details": {"input": call["input_tokens"], "output": call["output_tokens"]}}
+
+
+def score(trace_id, name, value, comment=None):
+    """트레이스에 BOOLEAN 점수 하나를 붙인다(user-feedback: 좋아요 1, 별로예요 0 / report: 신고 1).
+
+    계측이 꺼졌거나 트레이스 ID 가 없으면(계측 전 메시지) 건너뛰고 False. 사유(comment)는 가린 뒤 500자까지.
+    근거: Langfuse.create_score (langfuse 5.3.0), https://langfuse.com/docs/evaluation/evaluation-methods/scores-via-sdk
+    """
+    if _client is None or not trace_id:
+        return False
+    try:
+        _client.create_score(trace_id=trace_id, name=name, value=value, data_type="BOOLEAN",
+                             comment=mask_text(comment)[:500] if comment else None)
+        return True
+    except Exception as error:  # 관측 도구 문제로 응답이 실패하지 않게 한다
+        log("WARNING", "Langfuse 점수 전송 실패", score=name, error=type(error).__name__)
+        return False
 
 
 def flush():
