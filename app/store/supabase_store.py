@@ -138,6 +138,34 @@ class SupabaseStore:
                             user_id=f"eq.{uid}", status="eq.pending", due_at=f"lte.{iso(now)}")
         return [self._reminder(r) for r in rows]
 
+    # 크레딧 원장(쌓기만 한다. 서버에도 수정·삭제 권한이 없다)
+    def _call(self, function, **args):
+        r = self.http.post(f"/rpc/{function}", json=args)
+        r.raise_for_status()
+        return r.json()
+
+    def credit_balance(self, uid):
+        return self._call("credit_balance", p_user_id=uid)
+
+    def add_credits(self, uid, delta, reason, ref):
+        """기록 한 줄을 쌓는다. 같은 참조가 이미 있으면 쌓지 않고 False."""
+        r = self.http.post("/credit_ledger", json={"user_id": uid, "delta": delta, "reason": reason, "ref": ref},
+                           params={"on_conflict": "ref"},
+                           headers={"Prefer": "return=representation,resolution=ignore-duplicates"})
+        r.raise_for_status()
+        return bool(r.json())
+
+    def spend_credits(self, uid, amount, reason, ref):
+        """잔액 확인과 차감을 데이터베이스 함수 하나로 한다. 남은 잔액을 돌려주고, 모자라면 None."""
+        return self._call("spend_credits", p_user_id=uid, p_amount=amount, p_reason=reason, p_ref=ref)
+
+    def list_credits(self, uid, limit):
+        """최근 기록. 새 것부터."""
+        rows = self._get("credit_ledger", user_id=f"eq.{uid}", select="delta,reason,ref,created_at",
+                         order="id.desc", limit=limit)
+        return [{**r, "created_at": parse_time(r["created_at"])} for r in rows]
+
     def delete_all(self, uid):
+        """캐릭터, 설정, 대화, 기억, 약속을 지운다. 원장은 남긴다(지우면 가입 무료 크레딧을 다시 받을 수 있다)."""
         for table in ("messages", "summaries", "memories", "reminders", "characters", "user_settings"):
             self._delete(table, user_id=f"eq.{uid}")
