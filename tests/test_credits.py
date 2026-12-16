@@ -68,7 +68,7 @@ def test_zero_balance_is_rejected_and_saves_nothing():
     set_balance(0)
     r = chat()
     assert r.status_code == 402
-    assert r.json() == {"error": "insufficient_credits", "message": credits.empty_message(False), "balance": 0}
+    assert r.json() == {"error": "insufficient_credits", "message": credits.empty_message(False, False), "balance": 0}
     assert store.recent_messages(UID, 5) == []
     assert "chat" not in reasons()
 
