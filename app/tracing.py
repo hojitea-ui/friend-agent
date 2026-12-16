@@ -14,6 +14,7 @@ https://langfuse.com/docs/observability/sdk/instrumentation
 https://langfuse.com/docs/observability/sdk/advanced-features
 https://langfuse.com/docs/observability/features/masking
 """
+import hashlib
 import os
 import re
 from contextlib import contextmanager
@@ -78,6 +79,9 @@ OFF = _Off()
 _client = None
 # 트레이스마다 붙이는 배포 정보. init(settings) 에서 채운다.
 _deploy = {"environment": "local", "version": "local", "commit": "local"}
+# 프롬프트 A/B 테스트(AB_TEST). 사용자 ID 를 0~99 로 바꾼 값이 AB_SPLIT 보다 작으면 a(prod-a), 아니면 b(prod-b)
+AB_SPLIT = 50
+_ab_test = False
 
 
 def _make_client(environment):
@@ -101,8 +105,9 @@ def init(settings=None):
     environment 는 ENV(local, staging, production), version 은 Cloud Run 이 넣어 주는 리비전 이름(K_REVISION, 없으면 local),
     commit 은 COMMIT_SHA. 이 값으로 로컬 시험과 배포한 서비스의 트레이스, 리비전별 트레이스를 나눠 본다.
     """
-    global _client, _deploy
+    global _client, _deploy, _ab_test
     if settings is not None:
+        _ab_test = settings.ab_test
         _deploy = {"environment": settings.env, "version": settings.revision or "local", "commit": settings.commit}
     _client = _make_client(_deploy["environment"])
 
@@ -214,6 +219,65 @@ def score(trace_id, name, value, comment=None):
     except Exception as error:  # 관측 도구 문제로 응답이 실패하지 않게 한다
         log("WARNING", "Langfuse 점수 전송 실패", score=name, error=type(error).__name__)
         return False
+
+
+def prompt_label():
+    """Langfuse 프롬프트를 가져올 라벨. ENV 가 production 이면 production, 그 밖(staging, local)은 staging."""
+    return "production" if _deploy["environment"] == "production" else "staging"
+
+
+def get_prompt(name, fallback, label=None):
+    """Langfuse 프롬프트 관리에서 name 의 프롬프트를 라벨(기본은 prompt_label)로 가져온다.
+
+    - 계측이 꺼져 있으면(키 없음) None. 부르는 쪽이 코드 기본값을 쓴다.
+    - 가져오지 못하면 SDK 가 fallback(코드 기본값)으로 만든 프롬프트를 돌려준다(is_fallback=True).
+      이때는 generation 에 연결하지 않는다(link_prompt).
+    - SDK 가 가져온 프롬프트를 60초 동안 캐시하고, 지나면 뒤에서 새로 가져온다. 새 인스턴스의 첫 요청만 기다리게 되므로
+      기다리는 시간을 3초, 재시도 1번으로 줄인다.
+    근거: Langfuse.get_prompt (langfuse 5.3.0), https://langfuse.com/docs/prompt-management/get-started
+    """
+    if _client is None:
+        return None
+    try:
+        return _client.get_prompt(name, label=label or prompt_label(), type="text", fallback=fallback,
+                                  max_retries=1, fetch_timeout_seconds=3)
+    except Exception as error:  # 관측 도구 문제로 응답이 실패하지 않게 한다
+        log("WARNING", "Langfuse 프롬프트 가져오기 실패, 코드 기본값 사용", prompt=name, error=type(error).__name__)
+        return None
+
+
+def ab_variant(user_id):
+    """사용자의 A/B 그룹(a, b). 같은 사용자는 서버를 다시 켜도, 인스턴스가 달라도 늘 같은 그룹이다.
+
+    파이썬 hash() 는 프로세스마다 값이 달라지므로 쓰지 않는다.
+    """
+    bucket = int(hashlib.sha256(user_id.encode("utf-8")).hexdigest(), 16) % 100
+    return "a" if bucket < AB_SPLIT else "b"
+
+
+def get_user_prompt(name, fallback, user_id):
+    """(프롬프트, ab_variant). A/B 테스트가 꺼져 있으면 get_prompt 와 같고 ab_variant 는 None.
+
+    켜져 있으면 사용자 그룹의 라벨(prod-a, prod-b)로 가져온다. 가져오지 못하면 production 라벨, 그것도 안 되면 코드 기본값을 쓰고
+    ab_variant 는 fallback 으로 남긴다(다른 버전으로 답한 턴이 a, b 집계에 섞이지 않게).
+    근거: https://langfuse.com/docs/prompt-management/features/a-b-testing
+    """
+    if _client is None or not _ab_test:
+        return get_prompt(name, fallback), None
+    variant = ab_variant(user_id)
+    try:
+        prompt = _client.get_prompt(name, label=f"prod-{variant}", type="text", max_retries=1, fetch_timeout_seconds=3)
+        return prompt, variant
+    except Exception as error:
+        log("WARNING", "A/B 프롬프트 가져오기 실패, production 라벨 사용", prompt=name, error=type(error).__name__)
+        return get_prompt(name, fallback, label="production"), "fallback"
+
+
+def link_prompt(prompt):
+    """generation 에 연결할 프롬프트(start_observation 의 prompt=). 코드 기본값이면 연결하지 않는다."""
+    if prompt is None or getattr(prompt, "is_fallback", False):
+        return {}
+    return {"prompt": prompt}
 
 
 def flush():

@@ -39,6 +39,7 @@ class Settings:
     google_login: bool
     show_turn_panel: bool
     ocr_enabled: bool
+    ab_test: bool             # true 면 도구 선택 지시문을 사용자별로 prod-a, prod-b 라벨로 나눈다
 
 
 def load_dotenv(path):
@@ -115,6 +116,7 @@ def load_settings():
         # 개발용 "이번 턴" 패널. production 에서는 기본으로 끈다.
         show_turn_panel=env_flag("SHOW_TURN_PANEL", env != "production"),
         ocr_enabled=env_flag("OCR_ENABLED", False),  # 사진 글자 읽기. tesseract 프로그램이 필요하다
+        ab_test=env_flag("AB_TEST", False),
     )
     log("INFO", "앱을 시작합니다.", provider=settings.provider, model=settings.model, env=settings.env, byok=settings.byok,
         storage=settings.storage, auth=settings.auth, turn_panel=settings.show_turn_panel)
