@@ -9,9 +9,12 @@
 - /api/ocr: 사진 속 글자 읽기(OCR_ENABLED=true 일 때)
 - /api/memories, /api/reminders, /api/data: 기억, 약속, 내 데이터 관리
 - /api/credits: 남은 크레딧과 최근 기록(CREDITS=true 일 때)
+- /api/products, /api/orders, /api/payments/confirm: 크레딧 상품표, 주문, 결제 승인(토스페이먼츠 키가 있을 때)
+- /pay/success, /pay/fail: 결제를 마치고 돌아오는 페이지
 """
 import html
 import json
+import logging
 import os
 import re
 import time
@@ -19,9 +22,9 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app import agent, credits, ocr, tracing, when
+from app import agent, credits, ocr, payments, tracing, when
 from app.auth import Auth, User
 from app.config import ROOT, load_settings
 from app.llm import make_llm, provider_error_notice, provider_status
@@ -37,6 +40,7 @@ tracing.init(settings)  # Langfuse 키가 없으면 계측을 끄고 앱은 그�
 llm = None if settings.byok and not settings.credits else make_llm(settings)
 store = make_store(settings)
 current_user = Auth(settings)
+logging.getLogger("uvicorn.access").addFilter(payments.HidePaymentQuery())
 
 # FastAPI 기본 요청 추적을 끈다. 켜 두면 Cloud Run 이 붙여 보내는 추적 헤더를 이어받아 Langfuse 트레이스가 오류 없이 빠질 수 있다.
 app = FastAPI(title="AI 친구 에이전트", telemetry={"tracing": False})
@@ -91,6 +95,16 @@ class SettingsRequest(BaseModel):
     timezone: str | None = None
 
 
+class OrderRequest(BaseModel):
+    product_id: str  # 금액은 받지 않는다. 서버가 상품표에서 찾는다
+
+
+class ConfirmRequest(BaseModel):
+    payment_key: str = Field(min_length=1, max_length=200)
+    order_id: str = Field(min_length=6, max_length=64)
+    amount: int
+
+
 class ReportRequest(BaseModel):
     message_id: int
     reason: str = ""
@@ -130,7 +144,8 @@ def config():
             "supabase_publishable_key": settings.supabase_publishable_key if settings.auth == "supabase" else "",
             "google_login": settings.google_login, "show_turn_panel": settings.show_turn_panel,
             "ocr_enabled": settings.ocr_enabled, "byok": settings.byok,
-            "credits": settings.credits,
+            "credits": settings.credits, "payments": settings.payments,
+            "toss_client_key": settings.toss_client_key,  # 화면에 공개해도 되는 키. 시크릿 키는 넣지 않는다
             "options": OPTIONS, "cities": list(CITIES)}
 
 
@@ -206,7 +221,8 @@ def chat(req: ChatRequest, user: User = Depends(current_user), model=Depends(get
     if pays and not crisis:
         charge = credits.charge_chat(store, user.id)
         if charge is None:
-            return JSONResponse({"error": "insufficient_credits", "message": credits.empty_message(settings.byok),
+            return JSONResponse({"error": "insufficient_credits",
+                                 "message": credits.empty_message(settings.byok, settings.payments),
                                  "balance": store.credit_balance(user.id)}, status_code=402)
 
     def events():
@@ -241,7 +257,7 @@ def greeting(user: User = Depends(current_user), model=Depends(get_llm), pays=De
         return {"greeting": None, "need_key": True}
     # 먼저 말 걸기는 차감하지 않는다. 다만 운영자 키를 쓰므로 크레딧이 없으면 쉰다(약속도 그대로 남는다).
     if pays and credits.balance(store, user.id) < credits.CHAT_COST:
-        return {"greeting": None, "no_credits": True, "message": credits.empty_message(settings.byok)}
+        return {"greeting": None, "no_credits": True, "message": credits.empty_message(settings.byok, settings.payments)}
     result = agent.greet(user.id, model, store)
     tracing.flush()
     if pays and result and result.get("notice"):  # 운영자 키의 오류를 사용자에게 '내 키' 문제로 알리지 않는다
@@ -253,9 +269,51 @@ def greeting(user: User = Depends(current_user), model=Depends(get_llm), pays=De
 def get_credits(user: User = Depends(current_user)):
     if not settings.credits:
         raise HTTPException(404, "크레딧을 쓰지 않습니다")
-    return {"balance": credits.balance(store, user.id),
+    balance = credits.balance(store, user.id)
+    return {"balance": balance, "low": balance <= credits.LOW_BALANCE,
             "recent": [{"delta": r["delta"], "reason": r["reason"], "created_at": r["created_at"].isoformat()}
                        for r in store.list_credits(user.id, 10)]}
+
+
+# ── 크레딧 결제 ─────────────────────────────────────────────────────
+
+def payments_on():
+    if not settings.payments:
+        raise HTTPException(404, "결제를 쓰지 않습니다")
+
+
+@app.get("/api/products", dependencies=[Depends(payments_on)])
+def list_products():
+    return payments.catalog(settings)
+
+
+@app.post("/api/orders", dependencies=[Depends(payments_on)])
+def create_order(req: OrderRequest, user: User = Depends(current_user)):
+    order = payments.create_order(store, user.id, req.product_id)
+    if not order:
+        raise HTTPException(400, "없는 상품입니다")
+    return order
+
+
+@app.post("/api/orders/{order_id}/fail", dependencies=[Depends(payments_on)])
+def fail_order(order_id: str, user: User = Depends(current_user)):
+    """실패 페이지가 부른다. 내 주문이고 대기 상태일 때만 실패로 바뀐다. 바뀐 뒤의 상태를 돌려준다."""
+    store.fail_order(user.id, order_id)
+    order = store.get_order(user.id, order_id)
+    if not order:
+        raise HTTPException(404, "주문을 찾을 수 없습니다")
+    return {"status": order["status"]}
+
+
+@app.post("/api/payments/confirm", dependencies=[Depends(payments_on)])
+def confirm_payment(req: ConfirmRequest, user: User = Depends(current_user)):
+    status, body = payments.confirm(store, settings, user.id, req.order_id, req.payment_key, req.amount)
+    return JSONResponse(body, status_code=status)
+
+
+@app.get("/pay/{result}", response_class=HTMLResponse, dependencies=[Depends(payments_on)])
+def pay_result(result: Literal["success", "fail"]):
+    return (ROOT / "static" / "pay.html").read_text(encoding="utf-8")
 
 
 @app.post("/api/ocr")

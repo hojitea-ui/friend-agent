@@ -11,10 +11,12 @@ from app.logs import log
 
 SIGNUP_CREDITS = 30  # 처음 온 사용자에게 한 번 준다
 CHAT_COST = 1        # 메시지 하나
+LOW_BALANCE = 10     # 이만큼 이하로 남으면 화면에 알린다
 
 
-def empty_message(byok):
-    return "크레딧을 모두 썼어요." + (" 위쪽 칸에 내 LLM API 키를 넣으면 계속 대화할 수 있어요." if byok else "")
+def empty_message(byok, payments):
+    ways = [text for on, text in ((payments, "크레딧을 충전하"), (byok, "위쪽 칸에 내 LLM API 키를 넣으")) if on]
+    return "크레딧을 모두 썼어요." + (f" {'거나 '.join(ways)}면 계속 대화할 수 있어요." if ways else "")
 
 
 def grant_signup(store, uid):
