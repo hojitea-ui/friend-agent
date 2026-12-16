@@ -24,7 +24,8 @@ PROVIDERS = {
 @dataclass
 class Settings:
     provider: str
-    byok: bool                # true 면 사용자가 보낸 키(X-User-LLM-Key)로만 모델을 부른다
+    byok: bool                # true 면 사용자가 보낸 키(X-User-LLM-Key)로 모델을 부른다
+    credits: bool             # true 면 운영자 키로 처리한 메시지마다 크레딧을 차감한다
     api_key: str
     model: str
     base_url: str | None
@@ -74,9 +75,12 @@ def load_settings():
         stop(f"LLM_PROVIDER 값 '{provider}' 를 알 수 없어 앱을 시작하지 않습니다. openai, gemini, claude, fake 중 하나를 쓰세요.")
 
     # BYOK: 사용자가 요청마다 자기 키를 보낸다. 운영자 키는 읽지도 않아서, 사용자 키가 없을 때 운영자 키로 넘어갈 길이 없다.
+    # 크레딧(CREDITS)을 함께 켜면 운영자 키도 읽는다. 키를 보내지 않은 사용자의 메시지를 크레딧을 받고 처리하기 위해서다.
     byok = env_flag("BYOK", False)
-    api_key = "" if byok else os.environ.get("LLM_API_KEY", "").strip()
-    if provider != "fake" and not byok and not api_key:
+    credits = env_flag("CREDITS", False)
+    needs_operator_key = credits or not byok
+    api_key = os.environ.get("LLM_API_KEY", "").strip() if needs_operator_key else ""
+    if provider != "fake" and needs_operator_key and not api_key:
         stop("LLM_API_KEY 환경변수가 없어 앱을 시작하지 않습니다.")
 
     env = os.environ.get("ENV", "local").strip()
@@ -101,6 +105,7 @@ def load_settings():
     settings = Settings(
         provider=provider,
         byok=byok,
+        credits=credits,
         api_key=api_key,
         model=os.environ.get("LLM_MODEL", "").strip() or defaults["model"],
         base_url=defaults["base_url"],
@@ -119,5 +124,5 @@ def load_settings():
         ab_test=env_flag("AB_TEST", False),
     )
     log("INFO", "앱을 시작합니다.", provider=settings.provider, model=settings.model, env=settings.env, byok=settings.byok,
-        storage=settings.storage, auth=settings.auth, turn_panel=settings.show_turn_panel)
+        credits=settings.credits, storage=settings.storage, auth=settings.auth, turn_panel=settings.show_turn_panel)
     return settings

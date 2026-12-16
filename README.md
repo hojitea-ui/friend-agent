@@ -46,6 +46,7 @@ cd <저장소 이름>
 | `app/auth.py` | 요청한 사용자 확인(로그인 없음 또는 Supabase Auth) |
 | `app/store/` | 저장소. `memory_store.py`(서버 메모리), `supabase_store.py`(Supabase) |
 | `app/llm.py` | LLM 호출(OpenAI, Gemini, 가짜 응답) |
+| `app/credits.py` | 크레딧: 가입 무료 개수, 메시지당 차감 개수, 되돌리기 |
 | `app/config.py` | 설정 읽기. 꼭 필요한 값이 없으면 시작하지 않는다 |
 | `static/index.html` | 화면: 대화, 캐릭터 설정, 기억과 약속, 개발용 "이번 턴" 패널 |
 | `supabase/migrations/` | Supabase 테이블 생성 SQL |
@@ -75,6 +76,7 @@ cd <저장소 이름>
 | `SUPABASE_URL` | `https://<프로젝트>.supabase.co` | `AUTH=supabase` 일 때 필수 |
 | `SUPABASE_PUBLISHABLE_KEY` | `sb_publishable_...` | 브라우저에 공개해도 되는 키. 로그인에만 쓴다 |
 | `SUPABASE_SECRET_KEY` | `sb_secret_...` | `STORAGE=supabase` 일 때 필수. RLS를 건너뛰는 키라서 Secret Manager에 둔다 |
+| `CREDITS` | `true`, `false` | 운영자 키로 처리한 메시지마다 크레딧을 1개 차감한다. 잔액이 없으면 `/api/chat` 이 402 를 돌려준다. `BYOK=true` 와 함께 켜면 자기 키를 보낸 사용자는 차감하지 않고, 키가 없는 사용자만 `LLM_API_KEY` 로 처리하고 차감한다. `STORAGE=supabase` 면 `0003_credits.sql` 을 먼저 실행한다. 기본값 `false` |
 | `GOOGLE_LOGIN` | `true`, `false` | 구글 계정 연결 버튼 표시 |
 | `OCR_ENABLED` | `true`, `false` | 사진 글자 읽기(📷 버튼). 운영체제에 tesseract 프로그램과 한국어 데이터가 있어야 한다 |
 | `COMMIT_SHA` | 커밋 해시 | `/version` 에 표시된다. 자동 배포에서 넣는다 |
