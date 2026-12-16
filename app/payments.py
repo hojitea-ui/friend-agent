@@ -104,7 +104,10 @@ def confirm(store, settings, uid, order_id, payment_key, amount):
         return _fail(400, "amount_mismatch", "결제 금액이 주문과 달라 승인하지 않았어요. 돈은 빠져나가지 않았습니다.")
 
     # 멱등키는 주문 번호다. 같은 주문의 승인을 다시 보내도 토스페이먼츠는 첫 응답을 그대로 돌려준다.
-    status, body = _toss(settings, "POST", "/v1/payments/confirm", headers={"Idempotency-Key": order_id},
+    # 오류가 나도 키를 바꾸지 않는다. 바꾸면 승인된 결제가 "이미 처리된 결제" 오류로 돌아온다.
+    idempotency_key = order_id
+    log("INFO", "결제 승인 호출", order_id=order_id, idempotency_key=idempotency_key)
+    status, body = _toss(settings, "POST", "/v1/payments/confirm", headers={"Idempotency-Key": idempotency_key},
                          json={"paymentKey": payment_key, "orderId": order_id, "amount": order["amount"]})
     code = str(body.get("code") or "")
     if status is not None and 400 <= status < 500 and status != 429 and code not in NOT_FINAL:
