@@ -26,12 +26,23 @@ CANCEL_WORDS = ["취소", "지워", "없던 걸로", "안 알려 줘도", "안 �
 LIST_PATTERN = re.compile(r"(약속|알림|리마인드).*(뭐|목록|있어|있지|있었|보여|확인)")
 
 
-def router_prompt():
-    tools = "\n".join(f"- {name}: {t['desc']}. 인자 {t['args']}" for name, t in TOOLS.items())
+ROUTER_PROMPT_NAME = "router"   # Langfuse 프롬프트 관리의 이름
+
+
+def tool_list():
+    """지시문의 {{tools}} 자리에 들어갈 도구 목록. 코드의 TOOLS 에서 만든다."""
+    return "\n".join(f"- {name}: {t['desc']}. 인자 {t['args']}" for name, t in TOOLS.items())
+
+
+def router_template():
+    """도구 선택 지시문의 코드 기본값. Langfuse 프롬프트 router 버전 1과 같은 문장이고, 도구 목록 자리는 {{tools}} 다.
+
+    서비스는 Langfuse 에서 라벨(production/staging)로 가져온 문장을 쓰고, 가져오지 못하면 이 문장을 쓴다.
+    """
     return "\n".join([
         "너는 AI 친구 서비스에서 사용자 메시지에 답하기 전에 필요한 도구를 고르는 선택기다.",
         "쓸 수 있는 도구:",
-        tools,
+        "{{tools}}",
         "",
         "규칙:",
         "- 도구가 필요 없는 일상 대화면 tools 를 빈 배열로 둔다. 대부분의 메시지는 여기에 해당한다.",
@@ -47,6 +58,13 @@ def router_prompt():
         "- reason 은 고른 이유를 한국어 한 문장으로 쓴다.",
         '- 반드시 JSON 하나로만 답한다: {"tools": [{"name": "도구 이름", "args": {인자}}], "confidence": 0과 1 사이 숫자, "reason": "이유"}',
     ])
+
+
+def router_prompt(prompt=None):
+    """모델에 보낼 도구 선택 지시문. prompt 는 Langfuse 에서 가져온 프롬프트(없으면 코드 기본값)."""
+    if prompt is not None:
+        return prompt.compile(tools=tool_list())
+    return router_template().replace("{{tools}}", tool_list())
 
 
 @dataclass
@@ -112,11 +130,11 @@ def rule_choose(message, now, location):
 
 # ── 모델 ────────────────────────────────────────────────────────────
 
-def model_choose(message, history, now, location, llm):
+def model_choose(message, history, now, location, llm, prompt=None):
     recent = "\n".join(f"{m['role']}: {m['content']}" for m in history[-4:]) or "(없음)"
     user = (f"[지금] {now.isoformat()} ({when.WEEKDAYS[now.weekday()]}요일)\n[달력]\n{when.calendar_hint(now)}\n"
             f"[사용자 지역] {location}\n[최근 대화]\n{recent}\n\n[메시지]\n{message}")
-    data = llm.complete_json(router_prompt(), user)
+    data = llm.complete_json(router_prompt(prompt), user)
     tools = []
     for t in data.get("tools") or []:
         if isinstance(t, dict) and t.get("name") in TOOLS:
@@ -134,10 +152,10 @@ def model_choose(message, history, now, location, llm):
     return result
 
 
-def choose(message, history, now, location, llm):
+def choose(message, history, now, location, llm, prompt=None):
     if getattr(llm, "can_reason", False):
         try:
-            result = model_choose(message, history, now, location, llm)
+            result = model_choose(message, history, now, location, llm, prompt)
         except Exception as error:  # 모델 응답이 형식에 맞지 않으면 규칙으로 대신한다
             log("WARNING", "모델 도구 선택 실패, 키워드 규칙으로 대신함", error=type(error).__name__)
             result = rule_choose(message, now, location)

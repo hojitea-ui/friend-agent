@@ -16,7 +16,7 @@ from app import memory, tracing, when
 from app.llm import last_call, provider_error_notice, provider_status, reset_last_call
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, build_persona
-from app.router import choose
+from app.router import ROUTER_PROMPT_NAME, choose, router_template
 from app.safety import CRISIS_REPLY, is_crisis
 from app.tools import TOOLS, Context, run_tool
 
@@ -85,8 +85,15 @@ def _turn(message, uid, llm, store, show_panel, trace, result):
 
     # ② 도구 선택(규칙이 정하면 모델을 부르지 않아 토큰 0. decided_by 로 구분한다)
     reset_last_call()
-    with tracing.step(trace, "choose-tools", as_type="generation", model=model_name) as obs:
-        choice = choose(message, history, now, settings["location"], llm)
+    # 도구 선택 지시문은 Langfuse 프롬프트 관리에서 라벨로 가져온다(못 가져오면 코드 기본값). 가져온 버전을 generation 에 연결한다
+    # A/B 테스트(AB_TEST)가 켜져 있으면 사용자 그룹의 라벨로 가져오고, 그룹을 트레이스 metadata 에 남긴다
+    prompt = None
+    if getattr(llm, "can_reason", False):
+        prompt, variant = tracing.get_user_prompt(ROUTER_PROMPT_NAME, router_template(), uid)
+        if variant:
+            trace.add(ab_variant=variant)
+    with tracing.step(trace, "choose-tools", as_type="generation", model=model_name, **tracing.link_prompt(prompt)) as obs:
+        choice = choose(message, history, now, settings["location"], llm, prompt)
         picked = {"tools": choice.tools, "confidence": choice.confidence, "decided_by": choice.decided_by,
                   "action": choice.action, "reason": choice.reason, "guards": choice.guards}
         obs.update(**tracing.generation_fields(last_call(), model_name), output=picked,
