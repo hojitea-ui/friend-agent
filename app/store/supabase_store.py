@@ -138,6 +138,53 @@ class SupabaseStore:
                             user_id=f"eq.{uid}", status="eq.pending", due_at=f"lte.{iso(now)}")
         return [self._reminder(r) for r in rows]
 
+    # 크레딧 원장(쌓기만 한다. 서버에도 수정·삭제 권한이 없다)
+    def _call(self, function, **args):
+        r = self.http.post(f"/rpc/{function}", json=args)
+        r.raise_for_status()
+        return r.json()
+
+    def credit_balance(self, uid):
+        return self._call("credit_balance", p_user_id=uid)
+
+    def add_credits(self, uid, delta, reason, ref):
+        """기록 한 줄을 쌓는다. 같은 참조가 이미 있으면 쌓지 않고 False."""
+        r = self.http.post("/credit_ledger", json={"user_id": uid, "delta": delta, "reason": reason, "ref": ref},
+                           params={"on_conflict": "ref"},
+                           headers={"Prefer": "return=representation,resolution=ignore-duplicates"})
+        r.raise_for_status()
+        return bool(r.json())
+
+    def spend_credits(self, uid, amount, reason, ref):
+        """잔액 확인과 차감을 데이터베이스 함수 하나로 한다. 남은 잔액을 돌려주고, 모자라면 None."""
+        return self._call("spend_credits", p_user_id=uid, p_amount=amount, p_reason=reason, p_ref=ref)
+
+    def list_credits(self, uid, limit):
+        """최근 기록. 새 것부터."""
+        rows = self._get("credit_ledger", user_id=f"eq.{uid}", select="delta,reason,ref,created_at",
+                         order="id.desc", limit=limit)
+        return [{**r, "created_at": parse_time(r["created_at"])} for r in rows]
+
+    # 주문
+    def create_order(self, uid, order_id, product_id, amount, credits):
+        self._insert("orders", {"order_id": order_id, "user_id": uid, "product_id": product_id, "amount": amount,
+                                "credits": credits})
+
+    def get_order(self, uid, order_id):
+        """이 사용자의 주문 하나. 다른 사용자의 주문이면 None(user_id 조건으로 거른다)."""
+        rows = self._get("orders", user_id=f"eq.{uid}", order_id=f"eq.{order_id}", limit=1)
+        return rows[0] if rows else None
+
+    def fail_order(self, uid, order_id):
+        """대기 상태일 때만 실패로 바꾼다. 완료된 주문은 그대로 둔다."""
+        self._update("orders", {"status": "failed"}, user_id=f"eq.{uid}", order_id=f"eq.{order_id}", status="eq.pending")
+
+    def complete_order(self, uid, order_id, payment_key, approved_at):
+        """승인이 확인된 주문을 완료로 바꾸고 크레딧을 쌓는다(데이터베이스 함수 하나). 여러 번 불러도 한 번만 쌓인다. 잔액을 돌려준다."""
+        return self._call("complete_order", p_order_id=order_id, p_user_id=uid, p_payment_key=payment_key,
+                          p_approved_at=iso(approved_at))
+
     def delete_all(self, uid):
+        """캐릭터, 설정, 대화, 기억, 약속을 지운다. 원장과 주문은 남긴다(지우면 무료 크레딧을 다시 받을 수 있고, 결제를 맞춰 볼 기준이 없어진다)."""
         for table in ("messages", "summaries", "memories", "reminders", "characters", "user_settings"):
             self._delete(table, user_id=f"eq.{uid}")

@@ -24,7 +24,11 @@ PROVIDERS = {
 @dataclass
 class Settings:
     provider: str
-    byok: bool                # true 면 사용자가 보낸 키(X-User-LLM-Key)로만 모델을 부른다
+    byok: bool                # true 면 사용자가 보낸 키(X-User-LLM-Key)로 모델을 부른다
+    credits: bool             # true 면 운영자 키로 처리한 메시지마다 크레딧을 차감한다
+    payments: bool            # true 면 크레딧을 살 수 있다(크레딧이 켜져 있고 토스페이먼츠 키 두 개가 맞을 때)
+    toss_client_key: str      # 화면에 보내는 키
+    toss_secret_key: str      # 서버에서만 쓰는 키
     api_key: str
     model: str
     base_url: str | None
@@ -66,6 +70,23 @@ def stop(message):
     sys.exit(1)
 
 
+def load_toss(credits, env):
+    """토스페이먼츠 키를 읽는다. 결제를 열 수 없으면 빈 값을 돌려준다(앱은 결제 없이 그대로 돈다)."""
+    client = os.environ.get("TOSS_CLIENT_KEY", "").strip()
+    secret = os.environ.get("TOSS_SECRET_KEY", "").strip()
+    if not (credits and client and secret):
+        return "", ""
+    # 두 키를 바꿔 넣으면 시크릿 키가 화면으로 나간다. 종류와 환경(test, live)이 맞을 때만 결제를 연다.
+    mode = client.split("_")[0]
+    if mode not in ("test", "live") or not client.startswith(f"{mode}_gck_") or not secret.startswith(f"{mode}_gsk_"):
+        log("ERROR", "토스페이먼츠 키의 종류가 맞지 않아 결제를 끕니다. 클라이언트 키는 gck, 시크릿 키는 gsk 이고 둘 다 test 이거나 live 여야 합니다.")
+        return "", ""
+    if env == "production" and mode == "test":
+        log("ERROR", "production 에서는 테스트 키로 결제를 열지 않습니다. 돈을 내지 않고 크레딧을 얻을 수 있기 때문입니다.")
+        return "", ""
+    return client, secret
+
+
 def load_settings():
     load_dotenv(ROOT / ".env")
 
@@ -74,12 +95,16 @@ def load_settings():
         stop(f"LLM_PROVIDER 값 '{provider}' 를 알 수 없어 앱을 시작하지 않습니다. openai, gemini, claude, fake 중 하나를 쓰세요.")
 
     # BYOK: 사용자가 요청마다 자기 키를 보낸다. 운영자 키는 읽지도 않아서, 사용자 키가 없을 때 운영자 키로 넘어갈 길이 없다.
+    # 크레딧(CREDITS)을 함께 켜면 운영자 키도 읽는다. 키를 보내지 않은 사용자의 메시지를 크레딧을 받고 처리하기 위해서다.
     byok = env_flag("BYOK", False)
-    api_key = "" if byok else os.environ.get("LLM_API_KEY", "").strip()
-    if provider != "fake" and not byok and not api_key:
+    credits = env_flag("CREDITS", False)
+    needs_operator_key = credits or not byok
+    api_key = os.environ.get("LLM_API_KEY", "").strip() if needs_operator_key else ""
+    if provider != "fake" and needs_operator_key and not api_key:
         stop("LLM_API_KEY 환경변수가 없어 앱을 시작하지 않습니다.")
 
     env = os.environ.get("ENV", "local").strip()
+    toss_client, toss_secret = load_toss(credits, env)
     storage = os.environ.get("STORAGE", "memory").strip().lower()
     auth = os.environ.get("AUTH", "none").strip().lower()
     supabase_url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
@@ -101,6 +126,10 @@ def load_settings():
     settings = Settings(
         provider=provider,
         byok=byok,
+        credits=credits,
+        payments=bool(toss_client),
+        toss_client_key=toss_client,
+        toss_secret_key=toss_secret,
         api_key=api_key,
         model=os.environ.get("LLM_MODEL", "").strip() or defaults["model"],
         base_url=defaults["base_url"],
@@ -119,5 +148,5 @@ def load_settings():
         ab_test=env_flag("AB_TEST", False),
     )
     log("INFO", "앱을 시작합니다.", provider=settings.provider, model=settings.model, env=settings.env, byok=settings.byok,
-        storage=settings.storage, auth=settings.auth, turn_panel=settings.show_turn_panel)
+        credits=settings.credits, payments=settings.payments, storage=settings.storage, auth=settings.auth, turn_panel=settings.show_turn_panel)
     return settings

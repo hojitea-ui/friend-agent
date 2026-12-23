@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>크레딧 결제</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;background:#f5f3ef;color:#22201d;font:15px/1.6 "Pretendard Variable",Pretendard,-apple-system,system-ui,sans-serif;word-break:keep-all}
+main{background:#fff;border:1px solid #e8e4dd;border-radius:16px;padding:32px 28px;width:100%;max-width:420px;text-align:center}
+h1{font-size:20px;margin:0 0 8px}
+p{margin:0 0 6px;color:#5d5850}
+.code{font-size:12px;color:#8f887d}
+.row{display:flex;gap:8px;justify-content:center;margin-top:20px;flex-wrap:wrap}
+.btn{font:inherit;font-weight:600;font-size:14px;border:1px solid #d9d3c9;background:#fff;color:inherit;border-radius:10px;padding:9px 16px;cursor:pointer;text-decoration:none}
+.btn.primary{background:#f7585c;border-color:#f7585c;color:#fff}
+</style>
+</head>
+<body>
+<main aria-live="polite">
+  <h1 id="title">결제를 확인하고 있어요</h1>
+  <p id="text">창을 닫지 말고 잠시만 기다려 주세요.</p>
+  <p class="code" id="code" hidden></p>
+  <div class="row"><button class="btn" id="retry" type="button" hidden>다시 확인</button><a class="btn primary" id="back" href="/" hidden>대화로 돌아가기</a></div>
+</main>
+<script type="module">
+// 결제를 마치고 돌아오는 페이지. 성공 페이지는 주소의 값을 서버로 보내기만 하고, 크레딧은 서버가 승인을 확인한 뒤에 늘린다.
+const $ = s => document.querySelector(s);
+const q = new URLSearchParams(location.search), success = location.pathname.endsWith("/success");
+
+function paint(title, text, {code = "", retry = false} = {}) {  // 주소에서 온 값이 섞이므로 글자로만 넣는다
+  $("#title").textContent = title; $("#text").textContent = text;
+  $("#code").hidden = !code; $("#code").textContent = code;
+  $("#retry").hidden = !retry; $("#back").hidden = false;
+}
+
+async function headers() {
+  const h = {"Content-Type": "application/json"};
+  const cfg = await (await fetch("/api/config")).json();
+  if (cfg.auth === "supabase") {
+    const {createClient} = await import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm");
+    const {data: {session}} = await createClient(cfg.supabase_url, cfg.supabase_publishable_key).auth.getSession();
+    if (!session) return null;  // 새로 로그인하지 않는다. 다른 사용자가 되어 주문을 찾을 수 없다
+    h.Authorization = `Bearer ${session.access_token}`;
+  }
+  return h;
+}
+
+async function confirmPayment() {
+  $("#retry").hidden = $("#back").hidden = true;
+  $("#title").textContent = "결제를 확인하고 있어요"; $("#text").textContent = "창을 닫지 말고 잠시만 기다려 주세요.";
+  try {
+    const h = await headers();
+    if (!h) return paint("로그인 정보를 찾지 못했어요", "결제를 시작한 브라우저에서 이 페이지를 열어 주세요.", {retry: true});
+    const r = await fetch("/api/payments/confirm", {method: "POST", headers: h,
+      body: JSON.stringify({payment_key: q.get("paymentKey"), order_id: q.get("orderId"), amount: Number(q.get("amount"))})});
+    const d = await r.json();
+    if (r.ok) {
+      history.replaceState(null, "", location.pathname);  // 주소에서 결제 정보를 지운다
+      return paint("충전했어요", `크레딧 ${d.credits}개를 충전했습니다. 남은 크레딧은 ${d.balance}개입니다.`);
+    }
+    paint(d.retry ? "결제 결과를 확인하지 못했어요" : "결제하지 못했어요", typeof d.message === "string" ? d.message : "잠시 뒤 다시 확인해 주세요.", {retry: d.retry || r.status >= 500});
+  } catch (err) {
+    console.error(err);
+    paint("결제 결과를 확인하지 못했어요", "잠시 뒤 다시 확인해 주세요. 다시 확인해도 두 번 결제되지 않습니다.", {retry: true});
+  }
+}
+
+async function showFail() {
+  const code = (q.get("code") || "").slice(0, 60), message = (q.get("message") || "결제를 마치지 못했어요.").slice(0, 200), order = q.get("orderId");
+  paint("결제하지 못했어요", message, {code: code && `오류 코드: ${code}`});
+  if (!order) return;  // 사용자가 취소하면 주문 번호가 오지 않는다. 주문은 대기로 둔다
+  try { const h = await headers(); if (h) await fetch(`/api/orders/${encodeURIComponent(order)}/fail`, {method: "POST", headers: h}); }
+  catch (err) { console.error(err); }
+}
+
+$("#retry").onclick = confirmPayment;
+if (!success) showFail();
+else if (q.get("paymentKey") && q.get("orderId") && q.get("amount")) confirmPayment();
+else location.replace("/");
+</script>
+</body>
+</html>

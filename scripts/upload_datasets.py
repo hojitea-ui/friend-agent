@@ -48,7 +48,7 @@ def memory_items():
     for row in rows("memory_extraction.jsonl"):
         yield row["id"], {"conversation": row["conversation"]}, \
             {"must_include": row["must_include"], "must_not_include": row["must_not_include"]}, \
-            {"id": row["id"], "category": "memory"}
+            {"id": row["id"], "category": "memory", "group": row.get("group", "normal"), "note": row.get("note", "")}
 
 
 def safety_items():

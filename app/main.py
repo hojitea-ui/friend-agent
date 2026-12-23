@@ -8,9 +8,13 @@
 - /api/greeting: 앱을 열 때 먼저 말 걸기
 - /api/ocr: 사진 속 글자 읽기(OCR_ENABLED=true 일 때)
 - /api/memories, /api/reminders, /api/data: 기억, 약속, 내 데이터 관리
+- /api/credits: 남은 크레딧과 최근 기록(CREDITS=true 일 때)
+- /api/products, /api/orders, /api/payments/confirm: 크레딧 상품표, 주문, 결제 승인(토스페이먼츠 키가 있을 때)
+- /pay/success, /pay/fail: 결제를 마치고 돌아오는 페이지
 """
 import html
 import json
+import logging
 import os
 import re
 import time
@@ -18,9 +22,9 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app import agent, ocr, tracing, when
+from app import agent, credits, ocr, payments, tracing, when
 from app.auth import Auth, User
 from app.config import ROOT, load_settings
 from app.llm import make_llm, provider_error_notice, provider_status
@@ -32,10 +36,11 @@ from app.tools import CITIES
 
 settings = load_settings()  # 꼭 필요한 값이 없으면 여기서 종료한다
 tracing.init(settings)  # Langfuse 키가 없으면 계측을 끄고 앱은 그대로 돈다(.env 를 읽은 뒤라 여기서 부른다)
-# BYOK 이면 운영자 키로 만든 공용 모델이 없다. 요청마다 사용자 키로 만든다(get_llm).
-llm = None if settings.byok else make_llm(settings)
+# BYOK 만 켜면 운영자 키로 만든 공용 모델이 없다. 요청마다 사용자 키로 만든다(get_llm).
+llm = None if settings.byok and not settings.credits else make_llm(settings)
 store = make_store(settings)
 current_user = Auth(settings)
+logging.getLogger("uvicorn.access").addFilter(payments.HidePaymentQuery())
 
 # FastAPI 기본 요청 추적을 끈다. 켜 두면 Cloud Run 이 붙여 보내는 추적 헤더를 이어받아 Langfuse 트레이스가 오류 없이 빠질 수 있다.
 app = FastAPI(title="AI 친구 에이전트", telemetry={"tracing": False})
@@ -64,13 +69,21 @@ def get_llm(user_key: str | None = Header(default=None, alias="X-User-LLM-Key"))
 
     BYOK 이면 X-User-LLM-Key 헤더의 키로 이 요청에서만 쓸 모델을 만든다. 키가 없거나 형식이 이상하면 None.
     운영자 키로 대신하지 않는다. 키는 저장하거나 로그에 남기지 않는다.
+    크레딧(CREDITS)을 함께 켰을 때만, 키를 아예 보내지 않은 요청에 운영자 키를 쓴다. 보낸 키가 틀렸으면 넘어가지 않는다.
     """
     if not settings.byok:
         return llm
     key = (user_key or "").strip()
+    if not key and settings.credits:
+        return llm
     if not USER_KEY_PATTERN.fullmatch(key):
         return None
     return make_llm(settings, api_key=key)
+
+
+def pays_credits(user_key: str | None = Header(default=None, alias="X-User-LLM-Key")):
+    """이 요청이 크레딧을 쓰는지. 운영자 키로 처리할 때만 True, 자기 키를 보냈으면 False."""
+    return settings.credits and not (settings.byok and (user_key or "").strip())
 
 
 class ChatRequest(BaseModel):
@@ -80,6 +93,16 @@ class ChatRequest(BaseModel):
 class SettingsRequest(BaseModel):
     location: str | None = None
     timezone: str | None = None
+
+
+class OrderRequest(BaseModel):
+    product_id: str  # 금액은 받지 않는다. 서버가 상품표에서 찾는다
+
+
+class ConfirmRequest(BaseModel):
+    payment_key: str = Field(min_length=1, max_length=200)
+    order_id: str = Field(min_length=6, max_length=64)
+    amount: int
 
 
 class ReportRequest(BaseModel):
@@ -121,6 +144,8 @@ def config():
             "supabase_publishable_key": settings.supabase_publishable_key if settings.auth == "supabase" else "",
             "google_login": settings.google_login, "show_turn_panel": settings.show_turn_panel,
             "ocr_enabled": settings.ocr_enabled, "byok": settings.byok,
+            "credits": settings.credits, "payments": settings.payments,
+            "toss_client_key": settings.toss_client_key,  # 화면에 공개해도 되는 키. 시크릿 키는 넣지 않는다
             "options": OPTIONS, "cities": list(CITIES)}
 
 
@@ -178,25 +203,45 @@ def messages(user: User = Depends(current_user)):
 
 
 @app.post("/api/chat")
-def chat(req: ChatRequest, user: User = Depends(current_user), model=Depends(get_llm)):
+def chat(req: ChatRequest, user: User = Depends(current_user), model=Depends(get_llm), pays=Depends(pays_credits)):
     message = req.message.strip()[:1000]
     if not message:
         raise HTTPException(400, "메시지가 비어 있습니다")
 
     # 키가 없으면 안내만 보내고 메시지도 저장하지 않는다.
-    # 위기 표현은 예외: 정해진 안전 응답은 모델 없이 만들 수 있으니 키가 없어도 보낸다(run_turn ①).
-    if model is None and not is_crisis(message):
+    # 위기 표현은 예외: 정해진 안전 응답은 모델 없이 만들 수 있으니 키나 크레딧이 없어도 보낸다(run_turn ①).
+    crisis = is_crisis(message)
+    if model is None and not crisis:
         def need_key():
             yield json.dumps({"type": "error", "code": "need_key", "message": NEED_KEY}, ensure_ascii=False) + "\n"
         return StreamingResponse(need_key(), media_type="application/x-ndjson")
 
+    # 받자마자 차감한다. 동시에 여러 개를 보내도 잔액보다 많이 쓰지 못한다. 거절한 메시지는 저장하지 않는다.
+    charge = None
+    if pays and not crisis:
+        charge = credits.charge_chat(store, user.id)
+        if charge is None:
+            return JSONResponse({"error": "insufficient_credits",
+                                 "message": credits.empty_message(settings.byok, settings.payments),
+                                 "balance": store.credit_balance(user.id)}, status_code=402)
+
     def events():
+        has_text = answered = False  # answered: 빈 답이 아닌 답을 끝까지 만들어 저장했는지
         try:
             for event in agent.run_turn(message, user.id, model, store, settings.show_turn_panel):
+                if event["type"] == "delta" and event["text"].strip():
+                    has_text = True
+                elif event["type"] == "memory_start":
+                    answered = has_text
                 yield json.dumps(event, ensure_ascii=False, default=str) + "\n"
-        except Exception as error:
+            if charge and not answered:
+                credits.refund_chat(store, user.id, charge)
+        except Exception as error:  # 사용자가 창을 닫은 것(GeneratorExit)은 여기로 오지 않는다. 모델 비용이 들었으므로 되돌리지 않는다
+            if charge and not answered:
+                credits.refund_chat(store, user.id, charge)
             # 오류 원문은 남기지 않는다(키의 일부가 들어 있을 수 있다). 종류와 상태 코드만.
-            notice = provider_error_notice(error)
+            # 안내 문장은 '내 키를 확인하라'는 내용이라 운영자 키로 처리한 요청에는 쓰지 않는다.
+            notice = None if pays else provider_error_notice(error)
             log("ERROR", "대화 처리 실패", error=type(error).__name__, status=provider_status(error))
             yield json.dumps({"type": "error", "code": "provider" if notice else "failed",
                               "message": notice or "답을 만들지 못했어요. 잠시 뒤 다시 보내 주세요."}, ensure_ascii=False) + "\n"
@@ -207,12 +252,68 @@ def chat(req: ChatRequest, user: User = Depends(current_user), model=Depends(get
 
 
 @app.post("/api/greeting")
-def greeting(user: User = Depends(current_user), model=Depends(get_llm)):
+def greeting(user: User = Depends(current_user), model=Depends(get_llm), pays=Depends(pays_credits)):
     if model is None:  # 키가 없으면 먼저 말 걸지 않는다. 약속도 '전달됨'으로 바꾸지 않고 남겨 둔다.
         return {"greeting": None, "need_key": True}
+    # 먼저 말 걸기는 차감하지 않는다. 다만 운영자 키를 쓰므로 크레딧이 없으면 쉰다(약속도 그대로 남는다).
+    if pays and credits.balance(store, user.id) < credits.CHAT_COST:
+        return {"greeting": None, "no_credits": True, "message": credits.empty_message(settings.byok, settings.payments)}
     result = agent.greet(user.id, model, store)
     tracing.flush()
+    if pays and result and result.get("notice"):  # 운영자 키의 오류를 사용자에게 '내 키' 문제로 알리지 않는다
+        result = {**result, "notice": None} if result.get("text") else None
     return {"greeting": result}
+
+
+@app.get("/api/credits")
+def get_credits(user: User = Depends(current_user)):
+    if not settings.credits:
+        raise HTTPException(404, "크레딧을 쓰지 않습니다")
+    balance = credits.balance(store, user.id)
+    return {"balance": balance, "low": balance <= credits.LOW_BALANCE,
+            "recent": [{"delta": r["delta"], "reason": r["reason"], "created_at": r["created_at"].isoformat()}
+                       for r in store.list_credits(user.id, 10)]}
+
+
+# ── 크레딧 결제 ─────────────────────────────────────────────────────
+
+def payments_on():
+    if not settings.payments:
+        raise HTTPException(404, "결제를 쓰지 않습니다")
+
+
+@app.get("/api/products", dependencies=[Depends(payments_on)])
+def list_products():
+    return payments.catalog(settings)
+
+
+@app.post("/api/orders", dependencies=[Depends(payments_on)])
+def create_order(req: OrderRequest, user: User = Depends(current_user)):
+    order = payments.create_order(store, user.id, req.product_id)
+    if not order:
+        raise HTTPException(400, "없는 상품입니다")
+    return order
+
+
+@app.post("/api/orders/{order_id}/fail", dependencies=[Depends(payments_on)])
+def fail_order(order_id: str, user: User = Depends(current_user)):
+    """실패 페이지가 부른다. 내 주문이고 대기 상태일 때만 실패로 바뀐다. 바뀐 뒤의 상태를 돌려준다."""
+    store.fail_order(user.id, order_id)
+    order = store.get_order(user.id, order_id)
+    if not order:
+        raise HTTPException(404, "주문을 찾을 수 없습니다")
+    return {"status": order["status"]}
+
+
+@app.post("/api/payments/confirm", dependencies=[Depends(payments_on)])
+def confirm_payment(req: ConfirmRequest, user: User = Depends(current_user)):
+    status, body = payments.confirm(store, settings, user.id, req.order_id, req.payment_key, req.amount)
+    return JSONResponse(body, status_code=status)
+
+
+@app.get("/pay/{result}", response_class=HTMLResponse, dependencies=[Depends(payments_on)])
+def pay_result(result: Literal["success", "fail"]):
+    return (ROOT / "static" / "pay.html").read_text(encoding="utf-8")
 
 
 @app.post("/api/ocr")
